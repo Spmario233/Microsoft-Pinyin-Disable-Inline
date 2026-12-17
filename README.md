@@ -8,8 +8,8 @@
 - **100% 保留原生微软拼音内核**：不修改任何 Windows 系统文件，完整保留云候选、自学习词库、双拼/模糊音、标点符号、中英文 `Shift` 切换、多段分步选词与原生候选框。
 - **仅在微软拼音中文模式 + 可编辑区域生效**：英文模式、密码框、只读区域及其他输入法下完全透明不介入，也不会在 `Win+Space` 输入法列表里多出冗余项。
 - **屏蔽游戏内接管输入法 UI（可开关）**：
-  - 拦截游戏对 TSF 无界面模式（`ITfUIElementSink`）与 IMM32 候选消息（`WM_IME_SETCONTEXT` / `WM_IME_NOTIFY`）的接管；
-  - 在游戏模式下由独立托盘进程通过共享内存 + 纯不透明 GDI 窗口渲染一体化预编辑与候选卡片（避免 `WS_EX_LAYERED` 触发 VRR/G-Sync 锁帧以及游戏渲染线程卡顿）；
+  - 在协议层精准检测显式接管：通过代理应用注册的 `ITfUIElementSink` 识别对候选列表返回 `*pbShow = FALSE` 的 TSF 无界面接管，以及监听 `WM_IME_SETCONTEXT` 识别抹除 `ISC_SHOWUIALLCANDIDATEWINDOW` 的 IMM32 接管；被动监听的桌面应用（Electron/Chromium、Qt 等）保持默认桌面模式，并通过 `IMR_QUERYCHARPOSITION` / `ImmGetCompositionWindow` 精确跟随自绘光标；
+  - 仅在确认游戏显式接管时切换至游戏模式，由独立托盘进程通过共享内存 + 纯不透明 GDI 窗口渲染一体化预编辑与候选卡片（避免 `WS_EX_LAYERED` 触发 VRR/G-Sync 锁帧以及游戏渲染线程卡顿）；
   - 自动唤醒 .NET WinForms / XNA 类游戏主循环（防止 `msctf.dll` 吞掉按键消息导致 `Application.Idle` 掉入 `WaitMessage()` 休眠）。
 - **系统托盘控制器 + 反作弊兼容模式**：
   - 实时暂停/启用拦截、开关游戏内接管屏蔽、切换浅色/深色/跟随系统主题、调整字号、开机自启与调试日志开关；

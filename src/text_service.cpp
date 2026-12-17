@@ -3,6 +3,7 @@
 #include "log.h"
 #include "ui_hijack_guard.h"
 #include "overlay_ipc.h"
+#include <imm.h>
 #include <vector>
 #include <algorithm>
 
@@ -354,8 +355,14 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD d
     DebugLog("ActivateEx tid=%lu dwFlags=0x%lX", tid, dwFlags);
 
     // Install process-wide TSF UI-less guard BEFORE returning from ActivateEx
-    // so games calling ITfSource::AdviseSink(IID_ITfUIElementSink) afterward cannot hijack native UI.
+    // so games calling ITfSource::AdviseSink(IID_ITfUIElementSink) afterward are wrapped to detect explicit takeover.
+    SetThreadUiHijackCallback(&TextService::StaticOnExplicitUiHijack, this);
     InstallTsfUiLessGuard(m_tm);
+
+    if (HWND curWnd = GetFocus(); curWnd && IsWindow(curWnd)) {
+        AttachImmHijackObserver(curWnd);
+        m_immObservedHwnd = curWnd;
+    }
 
     // Advise our own internal ITfUIElementSink (bypasses game-sink swallow hook)
     m_tm->QueryInterface(IID_ITfUIElementMgr, (void**)&m_uiElementMgr);
@@ -414,6 +421,11 @@ STDMETHODIMP TextService::Deactivate() {
 
     DisengageShadow(true);
     UninstallTransitoryWakeHook();
+    SetThreadUiHijackCallback(nullptr, nullptr);
+    if (m_immObservedHwnd) {
+        DetachImmHijackObserver(m_immObservedHwnd);
+        m_immObservedHwnd = nullptr;
+    }
 
     UnadviseCompartment(&m_compOpenClose, &m_compOpenCloseCookie);
     UnadviseCompartment(&m_compConversion, &m_compConversionCookie);
@@ -636,23 +648,30 @@ void TextService::EngageShadow() {
     if (SUCCEEDED(hr)) {
         m_intercepting = true;
 
-        // If this looks like a custom-rendered / game window (CUAS/transitory with no native Win32 caret,
-        // or UI-less TSF mode), switch to off-thread unified game rendering so neither the game nor
-        // ChsIME's CandidateWindow.Host creates/resizes/hides Win32 windows on the game's render thread!
-        m_isGameMode = false;
-        if (m_realHwnd && IsWindow(m_realHwnd) && IsForceNativeUIFast()) {
-            GUITHREADINFO gti{};
-            gti.cbSize = sizeof(gti);
-            bool hasWin32Caret = (GetGUIThreadInfo(GetCurrentThreadId(), &gti) && gti.hwndCaret != nullptr);
-            if ((m_realCtxIsTransitory && !hasWin32Caret) || (m_activateFlags & TF_TMAE_UIELEMENTENABLEDONLY)) {
-                m_isGameMode = true;
-                if (m_immGuardedHwnd && m_immGuardedHwnd != m_realHwnd) {
-                    DetachImmUiGuard(m_immGuardedHwnd);
-                    m_immGuardedHwnd = nullptr;
-                }
-                if (m_immGuardedHwnd != m_realHwnd && AttachImmUiGuard(m_realHwnd)) {
-                    m_immGuardedHwnd = m_realHwnd;
-                }
+        // Attach passive IMM32 observer for CUAS/transitory windows so legacy IMM32-only games
+        // that strip ISC_SHOWUIALLCANDIDATEWINDOW are detected cleanly without misclassifying Qt/desktop apps.
+        if (m_realCtxIsTransitory && m_realHwnd && IsWindow(m_realHwnd)) {
+            if (m_immObservedHwnd && m_immObservedHwnd != m_realHwnd) {
+                DetachImmHijackObserver(m_immObservedHwnd);
+                m_immObservedHwnd = nullptr;
+            }
+            if (m_immObservedHwnd != m_realHwnd) {
+                AttachImmHijackObserver(m_realHwnd);
+                m_immObservedHwnd = m_realHwnd;
+            }
+        }
+
+        // Only enter Game Unified Mode when the app/game EXPLICITLY requested IME UI takeover
+        // (via TSF ITfUIElementSink::BeginUIElement returning *pbShow = FALSE, or IMM32 WM_IME_SETCONTEXT
+        // stripping ISC_SHOWUIALLCANDIDATEWINDOW). Desktop apps like Electron/Chromium/Qt stay in default mode!
+        m_isGameMode = (IsForceNativeUIFast() && IsThreadAppHijackingUi());
+        if (m_isGameMode && m_realHwnd && IsWindow(m_realHwnd)) {
+            if (m_immGuardedHwnd && m_immGuardedHwnd != m_realHwnd) {
+                DetachImmUiGuard(m_immGuardedHwnd);
+                m_immGuardedHwnd = nullptr;
+            }
+            if (m_immGuardedHwnd != m_realHwnd && AttachImmUiGuard(m_realHwnd)) {
+                m_immGuardedHwnd = m_realHwnd;
             }
         }
         // Check once on EngageShadow whether out-of-process overlay host is running
@@ -664,8 +683,9 @@ void TextService::EngageShadow() {
         }
         WakeTargetMessageLoop();
 
-        DebugLog("EngageShadow OK realDoc=%p realHwnd=%p prevAssoc=%p transitory=%d gameMode=%d",
-            m_realDoc, m_realHwnd, m_prevAssocDoc, m_realCtxIsTransitory ? 1 : 0, m_isGameMode ? 1 : 0);
+        DebugLog("EngageShadow OK realDoc=%p realHwnd=%p prevAssoc=%p transitory=%d gameMode=%d explicitHijack=%d",
+            m_realDoc, m_realHwnd, m_prevAssocDoc, m_realCtxIsTransitory ? 1 : 0, m_isGameMode ? 1 : 0,
+            IsThreadAppHijackingUi() ? 1 : 0);
     } else {
         DebugLog("EngageShadow FAILED hr=0x%08lX", hr);
         if (m_associated && m_realHwnd && IsWindow(m_realHwnd)) {
@@ -777,7 +797,19 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
         m_realDoc = pdimFocus;
         m_realDoc->AddRef();
     }
-    m_realHwnd = GetFocus();
+    HWND newFocus = GetFocus();
+    if (newFocus != m_immObservedHwnd) {
+        if (m_immObservedHwnd) {
+            DetachImmHijackObserver(m_immObservedHwnd);
+            m_immObservedHwnd = nullptr;
+        }
+        ResetThreadImmUiHijack();
+        if (newFocus && IsWindow(newFocus)) {
+            AttachImmHijackObserver(newFocus);
+            m_immObservedHwnd = newFocus;
+        }
+    }
+    m_realHwnd = newFocus;
     m_hasValidCaret = false;
     m_lastCaretQueryMs = 0;
 
@@ -823,12 +855,12 @@ STDMETHODIMP TextService::OnChange(REFGUID) {
 // ITfUIElementSink
 STDMETHODIMP TextService::BeginUIElement(DWORD dwUIElementId, BOOL* pbShow) {
     if (!m_active || !pbShow) return S_OK;
+    m_activeCandElementId = dwUIElementId;
     if (IsGameUnifiedMode()) {
         // Suppress ChsIME's in-thread CandidateWindow.Host so it NEVER stalls DirectX/game render thread!
         *pbShow = FALSE;
-        m_activeCandElementId = dwUIElementId;
-    } else if (IsEnabledFast() && IsForceNativeUIFast()) {
-        // Desktop apps: keep native Microsoft Pinyin candidate window visible
+    } else if (IsEnabledFast() && IsForceNativeUIFast() && IsThreadAppHijackingUi()) {
+        // App explicitly hijacked UI, but out-of-process overlay host isn't running -> force native UI visible
         *pbShow = TRUE;
     }
     WakeTargetMessageLoop();
@@ -899,6 +931,38 @@ bool TextService::IsGameUnifiedMode() const {
     return m_hasRemoteOverlay;
 }
 
+void TextService::StaticOnExplicitUiHijack(void* ctx) {
+    if (ctx) static_cast<TextService*>(ctx)->OnExplicitUiHijackDetected();
+}
+
+void TextService::OnExplicitUiHijackDetected() {
+    if (!m_active || !IsEnabledFast() || !IsForceNativeUIFast()) return;
+    bool wasGameMode = m_isGameMode;
+    m_isGameMode = true;
+    m_hasRemoteOverlay = (FindWindowW(kOverlayHostClassName, nullptr) != nullptr);
+    m_lastOverlayCheckMs = GetTickCount64();
+
+    if (m_intercepting && m_realHwnd && IsWindow(m_realHwnd)) {
+        if (m_immGuardedHwnd && m_immGuardedHwnd != m_realHwnd) {
+            DetachImmUiGuard(m_immGuardedHwnd);
+            m_immGuardedHwnd = nullptr;
+        }
+        if (m_immGuardedHwnd != m_realHwnd && AttachImmUiGuard(m_realHwnd)) {
+            m_immGuardedHwnd = m_realHwnd;
+        }
+    }
+    SetThreadSuppressNativeCandidateUI(IsGameUnifiedMode());
+
+    if (!wasGameMode) {
+        m_hasValidCaret = false;
+        m_lastCaretQueryMs = 0;
+        DebugLog("OnExplicitUiHijackDetected -> switched to GameUnifiedMode=%d", IsGameUnifiedMode() ? 1 : 0);
+        if (m_store && m_store->IsInComposition()) {
+            m_store->RefreshPreeditUI();
+        }
+    }
+}
+
 void TextService::WakeTargetMessageLoop() {
     // When TSF/msctf eats WM_KEYDOWN/WM_KEYUP for our ShadowDoc, the target WinForms/XNA game HWND
     // (like Terraria.exe) receives WM_NULL instead of WM_IME_COMPOSITION, which causes
@@ -935,10 +999,10 @@ RECT TextService::GetRealCaretRect() {
         if (hMon && GetMonitorInfoW(hMon, &mi)) work = mi.rcWork;
     }
 
-    // Fast path for custom-rendered games (CUAS/transitory with no native Win32 caret):
-    // NEVER invoke synchronous nested realCtx->RequestEditSession inside ShadowTextStore's lock,
-    // which causes WM_IME_REQUEST / CUAS lock stalls on DirectX/XNA game loops!
-    if (m_realCtxIsTransitory && !hasGtiCaret) {
+    // Fast path ONLY for confirmed UI-hijacking games:
+    // NEVER invoke synchronous nested realCtx->RequestEditSession or WM_IME_REQUEST inside ShadowTextStore's lock
+    // on DirectX/XNA game loops! Anchor cleanly at lower-center.
+    if (m_isGameMode) {
         RECT anchor = { 200, 200, 202, 224 };
         if (hasWr) {
             int winW = wr.right - wr.left;
@@ -959,7 +1023,7 @@ RECT TextService::GetRealCaretRect() {
         return anchor;
     }
 
-    // Native TSF apps (Chrome, Edge, Notepad, Word, VS Code, RichEdit)
+    // Native TSF apps (Chrome, Edge, Electron, Notepad, Word, VS Code, RichEdit)
     if (m_realDoc && !m_realCtxIsTransitory) {
         ITfContext* realCtx = nullptr;
         if (SUCCEEDED(m_realDoc->GetTop(&realCtx)) && realCtx) {
@@ -991,6 +1055,60 @@ RECT TextService::GetRealCaretRect() {
             m_hasValidCaret = true;
             m_lastCaretQueryMs = now;
             return m_lastValidCaret;
+        }
+    }
+
+    // Fallback 2: Custom-caret IMM32 desktop apps (Qt / Notepad--, GTK, Java Swing, etc.)
+    if (m_realCtxIsTransitory && hwnd && IsWindow(hwnd)) {
+        auto isNearWindow = [&](int x, int y) {
+            if (!hasWr) return (x > 0 || y > 0);
+            return (x >= wr.left - 32 && x <= wr.right + 32 && y >= wr.top - 32 && y <= wr.bottom + 32);
+        };
+
+        // 2a: WM_IME_REQUEST(IMR_QUERYCHARPOSITION) — supported by Qt (Notepad--), Scintilla, etc.
+        IMECHARPOSITION icp{};
+        icp.dwSize = sizeof(icp);
+        icp.dwCharPos = 0;
+        DWORD_PTR res = 0;
+        if (SendMessageTimeoutW(hwnd, WM_IME_REQUEST, IMR_QUERYCHARPOSITION, reinterpret_cast<LPARAM>(&icp),
+                                SMTO_ABORTIFHUNG | SMTO_NORMAL, 50, &res) && res != 0) {
+            if ((icp.pt.x != 0 || icp.pt.y != 0) && isNearWindow(icp.pt.x, icp.pt.y)) {
+                int lh = (icp.cLineHeight > 4 && icp.cLineHeight < 200) ? (int)icp.cLineHeight : 24;
+                m_lastValidCaret = { icp.pt.x, icp.pt.y, icp.pt.x + 2, icp.pt.y + lh };
+                m_hasValidCaret = true;
+                m_lastCaretQueryMs = now;
+                return m_lastValidCaret;
+            }
+        }
+
+        // 2b: IMM32 ImmGetCompositionWindow / ImmGetCandidateWindow
+        HIMC hImc = ImmGetContext(hwnd);
+        if (hImc) {
+            POINT pt{};
+            bool gotPt = false;
+            COMPOSITIONFORM cf{};
+            if (ImmGetCompositionWindow(hImc, &cf) && cf.dwStyle != CFS_DEFAULT) {
+                pt = cf.ptCurrentPos;
+                gotPt = true;
+            } else {
+                CANDIDATEFORM cand{};
+                cand.dwIndex = 0;
+                if (ImmGetCandidateWindow(hImc, 0, &cand) && cand.dwStyle != CFS_DEFAULT) {
+                    pt = cand.ptCurrentPos;
+                    gotPt = true;
+                }
+            }
+            ImmReleaseContext(hwnd, hImc);
+
+            if (gotPt && (pt.x > 0 || pt.y > 0)) {
+                ClientToScreen(hwnd, &pt);
+                if (isNearWindow(pt.x, pt.y)) {
+                    m_lastValidCaret = { pt.x, pt.y, pt.x + 2, pt.y + 24 };
+                    m_hasValidCaret = true;
+                    m_lastCaretQueryMs = now;
+                    return m_lastValidCaret;
+                }
+            }
         }
     }
 

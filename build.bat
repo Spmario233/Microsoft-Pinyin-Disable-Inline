@@ -42,7 +42,7 @@ cl /nologo /LD /EHsc /utf-8 /std:c++17 /O2 /MT /W3 /DUNICODE /D_UNICODE /DNOMINM
     "%ROOT%src\ui_hijack_guard.cpp" ^
     /Fo"%BUILD%\obj64\\" ^
     /Fe:"%BUILD%\MspyNoInline_x64.dll" ^
-    /link /DEF:"%ROOT%src\exports.def" ole32.lib oleaut32.lib user32.lib gdi32.lib advapi32.lib comctl32.lib uuid.lib
+    /link /DEF:"%ROOT%src\exports.def" ole32.lib oleaut32.lib user32.lib gdi32.lib advapi32.lib comctl32.lib imm32.lib uuid.lib
 if errorlevel 1 exit /b 1
 
 echo === Building Tray Controller (x64) ===
@@ -66,7 +66,7 @@ cl /nologo /LD /EHsc /utf-8 /std:c++17 /O2 /MT /W3 /DUNICODE /D_UNICODE /DNOMINM
     "%ROOT%src\ui_hijack_guard.cpp" ^
     /Fo"%BUILD%\obj32\\" ^
     /Fe:"%BUILD%\MspyNoInline_x86.dll" ^
-    /link /DEF:"%ROOT%src\exports.def" ole32.lib oleaut32.lib user32.lib gdi32.lib advapi32.lib comctl32.lib uuid.lib
+    /link /DEF:"%ROOT%src\exports.def" ole32.lib oleaut32.lib user32.lib gdi32.lib advapi32.lib comctl32.lib imm32.lib uuid.lib
 if errorlevel 1 exit /b 1
 endlocal
 

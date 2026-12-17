@@ -30,6 +30,7 @@ public:
     void MarkAllCommitted();
     void ForceHidePreedit();
     void ResetStateLocal();
+    void RefreshPreeditUI();
 
     // IUnknown
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override;
@@ -72,8 +73,6 @@ public:
     STDMETHODIMP OnEndComposition(ITfCompositionView* pComposition) override;
 
 private:
-    void RefreshPreeditUI();
-
     LONG m_ref = 1;
     IShadowStoreHost* m_host = nullptr;
     PreeditWindow* m_preeditWnd = nullptr;

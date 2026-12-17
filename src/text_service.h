@@ -77,6 +77,8 @@ private:
     void ClearShadowBuffer();
     void CommitViaUnicodeInput(const std::wstring& text);
     void PostDeferredSync();
+    void OnExplicitUiHijackDetected();
+    static void StaticOnExplicitUiHijack(void* ctx);
 
     void AdviseCompartment(REFGUID rguid, ITfCompartment** ppComp, DWORD* pCookie);
     void UnadviseCompartment(ITfCompartment** ppComp, DWORD* pCookie);
@@ -110,6 +112,7 @@ private:
     ITfDocumentMgr* m_realDoc = nullptr;
     HWND m_realHwnd = nullptr;
     HWND m_immGuardedHwnd = nullptr;
+    HWND m_immObservedHwnd = nullptr;
     ITfDocumentMgr* m_prevAssocDoc = nullptr;
     bool m_associated = false;
     bool m_realCtxIsTransitory = false;
