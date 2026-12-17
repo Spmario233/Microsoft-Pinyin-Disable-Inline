@@ -384,6 +384,9 @@ LRESULT PreeditWindow::HandleMsgWnd(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_DEFERRED_SYNC:
         if (m_cb) m_cb->OnHostDeferredSync();
         return 0;
+    case WM_NCDESTROY:
+        m_msgHwnd = nullptr;
+        return 0;
     default:
         return DefWindowProcW(m_msgHwnd, msg, wp, lp);
     }

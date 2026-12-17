@@ -566,15 +566,25 @@ bool TextService::IsDocEligibleForShadow(ITfDocumentMgr* doc) const {
 }
 
 void TextService::PostDeferredSync() {
-    if (m_syncQueued) return;
-    if (m_preeditWnd && m_preeditWnd->GetHwnd()) {
-        m_syncQueued = true;
-        PostMessageW(m_preeditWnd->GetHwnd(), WM_APP_DEFERRED_SYNC, 0, 0);
+    ULONGLONG now = GetTickCount64();
+    if (m_syncQueuedMs != 0 && (now - m_syncQueuedMs) < 80) return;
+    if (!m_preeditWnd) return;
+    HWND msgHwnd = m_preeditWnd->GetHwnd();
+    if (!msgHwnd || !IsWindow(msgHwnd)) {
+        m_preeditWnd->Create();
+        msgHwnd = m_preeditWnd->GetHwnd();
+    }
+    if (msgHwnd && IsWindow(msgHwnd)) {
+        if (PostMessageW(msgHwnd, WM_APP_DEFERRED_SYNC, 0, 0)) {
+            m_syncQueuedMs = (now != 0) ? now : 1;
+        } else {
+            m_syncQueuedMs = 0;
+        }
     }
 }
 
 void TextService::SyncInterceptionState() {
-    m_syncQueued = false;
+    m_syncQueuedMs = 0;
     if (!m_active || !m_tm || !m_shadowDoc) return;
 
     BOOL isThreadFocus = FALSE;
@@ -720,9 +730,14 @@ void TextService::DisengageShadow(bool restoreFocus) {
     }
 
     if (m_associated && m_tm && m_realHwnd && IsWindow(m_realHwnd)) {
-        ITfDocumentMgr* tmp = nullptr;
-        m_tm->AssociateFocus(m_realHwnd, m_prevAssocDoc, &tmp);
-        if (tmp) tmp->Release();
+        // When restoreFocus==false and the SAME window switched its own ITfDocumentMgr
+        // (e.g., Chromium/Electron switching between disabled/text docs on Chrome_WidgetWin_1),
+        // avoid clobbering the app's newly associated doc with stale m_prevAssocDoc.
+        if (restoreFocus || m_realHwnd != GetFocus()) {
+            ITfDocumentMgr* tmp = nullptr;
+            m_tm->AssociateFocus(m_realHwnd, m_prevAssocDoc, &tmp);
+            if (tmp) tmp->Release();
+        }
     }
     if (m_prevAssocDoc) {
         m_prevAssocDoc->Release();
@@ -817,7 +832,10 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
     return S_OK;
 }
 
-STDMETHODIMP TextService::OnPushContext(ITfContext*) { return S_OK; }
+STDMETHODIMP TextService::OnPushContext(ITfContext*) {
+    if (m_active && !m_switchingFocus && !m_intercepting) PostDeferredSync();
+    return S_OK;
+}
 STDMETHODIMP TextService::OnPopContext(ITfContext*) { return S_OK; }
 
 // ITfThreadFocusSink
@@ -920,6 +938,9 @@ STDMETHODIMP TextService::EndUIElement(DWORD dwUIElementId) {
             CandidateSnapshot empty;
             m_preeditWnd->UpdateCandidates(empty);
         }
+    }
+    if (!m_intercepting && IsEnabledFast()) {
+        PostDeferredSync();
     }
     WakeTargetMessageLoop();
     return S_OK;
@@ -1137,10 +1158,20 @@ void TextService::QueueCommitDirect(const std::wstring& text) {
 }
 
 void TextService::QueueFlushCommit() {
-    if (m_flushQueued) return;
-    if (m_preeditWnd && m_preeditWnd->GetHwnd()) {
-        m_flushQueued = true;
-        PostMessageW(m_preeditWnd->GetHwnd(), WM_APP_FLUSH_COMMIT, 0, 0);
+    ULONGLONG now = GetTickCount64();
+    if (m_flushQueuedMs != 0 && (now - m_flushQueuedMs) < 80) return;
+    if (!m_preeditWnd) return;
+    HWND msgHwnd = m_preeditWnd->GetHwnd();
+    if (!msgHwnd || !IsWindow(msgHwnd)) {
+        m_preeditWnd->Create();
+        msgHwnd = m_preeditWnd->GetHwnd();
+    }
+    if (msgHwnd && IsWindow(msgHwnd)) {
+        if (PostMessageW(msgHwnd, WM_APP_FLUSH_COMMIT, 0, 0)) {
+            m_flushQueuedMs = (now != 0) ? now : 1;
+        } else {
+            m_flushQueuedMs = 0;
+        }
     }
 }
 
@@ -1151,7 +1182,7 @@ void TextService::OnHostCommitDirect(const std::wstring& text) {
 }
 
 void TextService::OnHostFlushCommit() {
-    m_flushQueued = false;
+    m_flushQueuedMs = 0;
     if (!m_active || !m_store) return;
 
     // If a new composition already started before we flushed, don't wipe it!
@@ -1248,6 +1279,7 @@ void TextService::CommitViaUnicodeInput(const std::wstring& text) {
 }
 
 void TextService::OnHostDeferredSync() {
+    m_syncQueuedMs = 0;
     if (!m_active) return;
     SyncInterceptionState();
 }

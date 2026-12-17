@@ -123,8 +123,8 @@ private:
 
     bool m_intercepting = false;
     bool m_switchingFocus = false;
-    bool m_flushQueued = false;
-    bool m_syncQueued = false;
+    ULONGLONG m_flushQueuedMs = 0;
+    ULONGLONG m_syncQueuedMs = 0;
     RECT m_lastValidCaret = { 200, 200, 202, 224 };
     bool m_hasValidCaret = false;
     ULONGLONG m_lastCaretQueryMs = 0;
