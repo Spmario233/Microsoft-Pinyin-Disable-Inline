@@ -859,8 +859,9 @@ STDMETHODIMP TextService::BeginUIElement(DWORD dwUIElementId, BOOL* pbShow) {
     if (IsGameUnifiedMode()) {
         // Suppress ChsIME's in-thread CandidateWindow.Host so it NEVER stalls DirectX/game render thread!
         *pbShow = FALSE;
-    } else if (IsEnabledFast() && IsForceNativeUIFast() && IsThreadAppHijackingUi()) {
-        // App explicitly hijacked UI, but out-of-process overlay host isn't running -> force native UI visible
+    } else {
+        // Desktop mode (or fallback when overlay host isn't running): ALWAYS set *pbShow = TRUE
+        // because pbShow is an [out] parameter that msctf initializes to FALSE!
         *pbShow = TRUE;
     }
     WakeTargetMessageLoop();

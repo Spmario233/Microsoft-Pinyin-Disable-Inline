@@ -239,7 +239,7 @@ static HRESULT STDMETHODCALLTYPE Hooked_BeginUIElement(ITfUIElementMgr* pThis, I
     if (isCandList && SUCCEEDED(hr) && pbShow && IsEnabledFast() && IsForceNativeUIFast()) {
         if (g_suppressNativeCandUI) {
             *pbShow = FALSE;
-        } else if (g_tlsTsfUiHijacked || g_tlsImmUiHijacked) {
+        } else {
             *pbShow = TRUE;
         }
     }
