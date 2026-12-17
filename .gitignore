@@ -1,0 +1,20 @@
+# Build outputs
+build/
+*.dll
+*.exe
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.idb
+
+# Logs & temporary files
+*.log
+*.tmp
+
+# IDE / Editor
+.vs/
+.vscode/
+*.user
+*.suo
