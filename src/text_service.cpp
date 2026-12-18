@@ -321,6 +321,13 @@ bool TextService::IsExcludedProcess() const {
         L"consent.exe",
         L"csrss.exe",
         L"winlogon.exe",
+        L"explorer.exe",
+        L"ShellHost.exe",
+        L"ShellExperienceHost.exe",
+        L"StartMenuExperienceHost.exe",
+        L"SearchHost.exe",
+        L"Widgets.exe",
+        L"Taskmgr.exe",
         L"MspyNoInlineTray.exe"
     };
     for (const wchar_t* ex : kExcluded) {
@@ -358,11 +365,6 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD d
     // so games calling ITfSource::AdviseSink(IID_ITfUIElementSink) afterward are wrapped to detect explicit takeover.
     SetThreadUiHijackCallback(&TextService::StaticOnExplicitUiHijack, this);
     InstallTsfUiLessGuard(m_tm);
-
-    if (HWND curWnd = GetFocus(); curWnd && IsWindow(curWnd)) {
-        AttachImmHijackObserver(curWnd);
-        m_immObservedHwnd = curWnd;
-    }
 
     // Advise our own internal ITfUIElementSink (bypasses game-sink swallow hook)
     m_tm->QueryInterface(IID_ITfUIElementMgr, (void**)&m_uiElementMgr);
@@ -819,9 +821,16 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
             m_immObservedHwnd = nullptr;
         }
         ResetThreadImmUiHijack();
-        if (newFocus && IsWindow(newFocus)) {
-            AttachImmHijackObserver(newFocus);
-            m_immObservedHwnd = newFocus;
+        if (m_realDoc && newFocus && IsWindow(newFocus)) {
+            ITfContext* topCtx = nullptr;
+            if (SUCCEEDED(m_realDoc->GetTop(&topCtx)) && topCtx) {
+                TF_STATUS st{};
+                if (SUCCEEDED(topCtx->GetStatus(&st)) && (st.dwStaticFlags & TS_SS_TRANSITORY)) {
+                    AttachImmHijackObserver(newFocus);
+                    m_immObservedHwnd = newFocus;
+                }
+                topCtx->Release();
+            }
         }
     }
     m_realHwnd = newFocus;

@@ -183,6 +183,10 @@ static bool IsSystemImeSink(ITfUIElementSink* sink, std::wstring* outModName = n
         L"msctf.dll",
         L"TextInputFramework.dll",
         L"InputHost.dll",
+        L"Windows.UI.Core.TextInput.dll",
+        L"Windows.UI.Xaml.dll",
+        L"Microsoft.UI.Xaml.dll",
+        L"CoreMessaging.dll",
         L"imm32.dll",
         L"user32.dll",
         L"ChsIME.exe",
@@ -249,6 +253,51 @@ static HRESULT STDMETHODCALLTYPE Hooked_BeginUIElement(ITfUIElementMgr* pThis, I
 static const UINT_PTR kImmGuardSubclassId = 0x4D535059;        // 'MSPY'
 static const UINT_PTR kImmObsWndSubclassId = 0x4D53505A;       // 'MSPZ'
 static const UINT_PTR kDefaultImeObsSubclassId = 0x4D53505B;   // 'MSP['
+
+static bool IsUnsafeToSubclass(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return true;
+
+    DWORD pid = 0;
+    DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId() || tid != GetCurrentThreadId()) return true;
+
+    wchar_t cls[128] = {};
+    if (GetClassNameW(hwnd, cls, 128) > 0) {
+        if (wcsstr(cls, L"Xaml") || wcsstr(cls, L"InputSite") || wcsstr(cls, L"CoreWindow") ||
+            wcsstr(cls, L"Composition") || wcsstr(cls, L"Shell_Tray") || wcsstr(cls, L"Shell_SecondaryTray") ||
+            wcsstr(cls, L"Overflow") || _wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0) {
+            return true;
+        }
+    }
+
+    // Never subclass a window whose WndProc belongs to InputHost / XAML / WinUI / CoreMessaging:
+    // InputHost.dll's WindowsMessageDeliveryAdapter fail-fasts with E_UNEXPECTED (0xC0000409)
+    // if GWLP_WNDPROC is replaced by comctl32!MasterSubclassProc!
+    LONG_PTR wp = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    if (wp) {
+        HMODULE hMod = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(wp), &hMod) && hMod) {
+            wchar_t path[MAX_PATH] = {};
+            if (GetModuleFileNameW(hMod, path, MAX_PATH) > 0) {
+                const wchar_t* name = wcsrchr(path, L'\\');
+                name = name ? name + 1 : path;
+                static const wchar_t* const kProtectedMods[] = {
+                    L"InputHost.dll",
+                    L"Windows.UI.Xaml.dll",
+                    L"Windows.UI.Core.TextInput.dll",
+                    L"CoreMessaging.dll",
+                    L"Microsoft.UI.Xaml.dll",
+                    L"Microsoft.UI.Input.dll",
+                };
+                for (const wchar_t* m : kProtectedMods) {
+                    if (_wcsicmp(name, m) == 0) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 
 static LRESULT CALLBACK DefaultImeObserverSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                                        UINT_PTR uIdSubclass, DWORD_PTR) {
@@ -431,7 +480,7 @@ HRESULT UnadviseInternalUIElementSink(ITfThreadMgr* ptm, DWORD dwCookie) {
 }
 
 void AttachImmHijackObserver(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) return;
+    if (IsUnsafeToSubclass(hwnd)) return;
     SetWindowSubclass(hwnd, ImmHijackObserverSubclassProc, kImmObsWndSubclassId, 0);
 }
 
@@ -446,7 +495,7 @@ void DetachImmHijackObserver(HWND hwnd) {
 }
 
 bool AttachImmUiGuard(HWND hwnd) {
-    if (!hwnd || !IsWindow(hwnd)) return false;
+    if (IsUnsafeToSubclass(hwnd)) return false;
     if (!IsForceNativeUIFast()) return false;
 
     if (SetWindowSubclass(hwnd, GameImmGuardSubclassProc, kImmGuardSubclassId, 0)) {
