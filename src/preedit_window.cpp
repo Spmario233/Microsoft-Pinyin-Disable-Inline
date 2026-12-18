@@ -202,9 +202,21 @@ RECT PreeditWindow::UpdateAndShow(const std::wstring& text, LONG caretPos, const
 
     int lx = targetCaretRect.left;
     int ly = targetCaretRect.bottom + gapY;
-    int candReserve = MulDiv(gameUnifiedMode ? 90 : 140, (int)localDpi, 96);
-    if (ly + estH + candReserve > localWork.bottom && targetCaretRect.top - estH - gapY >= localWork.top) {
-        ly = targetCaretRect.top - estH - gapY;
+    // Microsoft Pinyin horizontal candidate bar is ~46-50 logical px tall;
+    // only flip above the cursor when there genuinely isn't room for preedit + candidate bar below.
+    int candH = MulDiv(gameUnifiedMode ? 48 : 52, (int)localDpi, 96);
+    int candReserve = candH + MulDiv(4, (int)localDpi, 96);
+    if (ly + estH + candReserve > localWork.bottom) {
+        // Place preedit high enough above the caret so the candidate bar docking beneath it
+        // sits cleanly above the active line instead of covering the text being typed.
+        int flipY = gameUnifiedMode
+            ? (targetCaretRect.top - estH - candH - gapY)
+            : (targetCaretRect.top - estH - candH - gapY);
+        if (flipY >= localWork.top) {
+            ly = flipY;
+        } else if (targetCaretRect.top - estH - gapY >= localWork.top) {
+            ly = targetCaretRect.top - estH - gapY;
+        }
     }
     if (lx + estW > localWork.right) lx = localWork.right - estW;
     if (lx < localWork.left) lx = localWork.left;

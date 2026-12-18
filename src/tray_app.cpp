@@ -292,7 +292,8 @@ static void ShowContextMenu(HWND hwnd) {
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     static UINT s_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
-    if (msg == s_taskbarCreated) {
+    if (msg == s_taskbarCreated && s_taskbarCreated != 0) {
+        UpdateTrayIcon();
         g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         Shell_NotifyIconW(NIM_ADD, &g_nid);
         return 0;
@@ -381,7 +382,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     wc.lpszClassName = L"MspyNoInlineTrayWnd";
     RegisterClassExW(&wc);
 
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"MspyNoInlineTray", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, nullptr);
+    // Use a hidden top-level WS_POPUP window (NOT HWND_MESSAGE!) so Windows broadcasts
+    // like TaskbarCreated reach WndProc whenever explorer.exe restarts.
+    g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"MspyNoInlineTray", WS_POPUP,
+        0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+    if (g_hwnd) {
+        UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+        if (taskbarCreated) {
+            ChangeWindowMessageFilterEx(g_hwnd, taskbarCreated, MSGFLT_ALLOW, nullptr);
+        }
+    }
 
     g_iconEnabled = CreateBadgeIcon(RGB(0, 120, 215), L"拼");
     g_iconPaused = CreateBadgeIcon(RGB(120, 120, 124), L"停");

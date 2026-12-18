@@ -189,6 +189,9 @@ class GetCaretRectEditSession : public ITfEditSession {
 public:
     RECT m_rc = { 0, 0, 0, 0 };
     bool m_ok = false;
+    HRESULT m_extHr = E_FAIL;
+    LONG m_selStart = -1;
+    LONG m_selEnd = -1;
 
     explicit GetCaretRectEditSession(ITfContext* ctx) : m_ctx(ctx) { m_ctx->AddRef(); }
     ~GetCaretRectEditSession() { m_ctx->Release(); }
@@ -210,14 +213,52 @@ public:
         TF_SELECTION sel{};
         ULONG fetched = 0;
         if (SUCCEEDED(m_ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched > 0 && sel.range) {
+            ITfRangeACP* acp = nullptr;
+            if (SUCCEEDED(sel.range->QueryInterface(IID_ITfRangeACP, (void**)&acp)) && acp) {
+                LONG len = 0;
+                if (SUCCEEDED(acp->GetExtent(&m_selStart, &len))) {
+                    m_selEnd = m_selStart + len;
+                }
+                acp->Release();
+            }
+
             ITfContextView* view = nullptr;
             if (SUCCEEDED(m_ctx->GetActiveView(&view)) && view) {
                 BOOL clipped = FALSE;
                 RECT rc{};
-                if (SUCCEEDED(view->GetTextExt(ec, sel.range, &rc, &clipped))) {
-                    if (rc.bottom > rc.top || rc.right > rc.left) {
-                        m_rc = rc;
-                        m_ok = true;
+                m_extHr = view->GetTextExt(ec, sel.range, &rc, &clipped);
+                if (SUCCEEDED(m_extHr) && (rc.bottom > rc.top || rc.right > rc.left)) {
+                    m_rc = rc;
+                    m_ok = true;
+                } else {
+                    // Fallback for TSF stores (e.g. Chromium EditContext) that return TS_E_NOLAYOUT or empty rect
+                    // for a zero-width collapsed selection range: probe 1 adjacent character!
+                    ITfRange* probe = nullptr;
+                    if (SUCCEEDED(sel.range->Clone(&probe)) && probe) {
+                        LONG shifted = 0;
+                        if (SUCCEEDED(probe->ShiftEnd(ec, 1, &shifted, nullptr)) && shifted > 0) {
+                            RECT rc2{};
+                            HRESULT hr2 = view->GetTextExt(ec, probe, &rc2, &clipped);
+                            if (SUCCEEDED(hr2) && (rc2.bottom > rc2.top || rc2.right > rc2.left)) {
+                                m_rc = { rc2.left, rc2.top, rc2.left + 2, rc2.bottom };
+                                m_ok = true;
+                                m_extHr = hr2;
+                            }
+                        }
+                        if (!m_ok) {
+                            probe->Collapse(ec, TF_ANCHOR_START);
+                            shifted = 0;
+                            if (SUCCEEDED(probe->ShiftStart(ec, -1, &shifted, nullptr)) && shifted < 0) {
+                                RECT rc2{};
+                                HRESULT hr2 = view->GetTextExt(ec, probe, &rc2, &clipped);
+                                if (SUCCEEDED(hr2) && (rc2.bottom > rc2.top || rc2.right > rc2.left)) {
+                                    m_rc = { rc2.right, rc2.top, rc2.right + 2, rc2.bottom };
+                                    m_ok = true;
+                                    m_extHr = hr2;
+                                }
+                            }
+                        }
+                        probe->Release();
                     }
                 }
                 view->Release();
@@ -1060,7 +1101,10 @@ RECT TextService::GetRealCaretRect() {
         if (SUCCEEDED(m_realDoc->GetTop(&realCtx)) && realCtx) {
             auto* es = new GetCaretRectEditSession(realCtx);
             HRESULT hrSess = S_OK;
-            realCtx->RequestEditSession(m_tid, es, TF_ES_SYNC | TF_ES_READ, &hrSess);
+            HRESULT hrReq = realCtx->RequestEditSession(m_tid, es, TF_ES_SYNC | TF_ES_READ, &hrSess);
+            DebugLog("GetRealCaretRect TSF hrReq=0x%08lX hrSess=0x%08lX sel=[%ld,%ld] extHr=0x%08lX ok=%d rc=[%ld,%ld,%ld,%ld]",
+                hrReq, hrSess, es->m_selStart, es->m_selEnd, es->m_extHr, es->m_ok ? 1 : 0,
+                es->m_rc.left, es->m_rc.top, es->m_rc.right, es->m_rc.bottom);
             if (es->m_ok) {
                 m_lastValidCaret = es->m_rc;
                 m_hasValidCaret = true;
