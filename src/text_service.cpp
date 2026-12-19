@@ -227,31 +227,47 @@ public:
                 BOOL clipped = FALSE;
                 RECT rc{};
                 m_extHr = view->GetTextExt(ec, sel.range, &rc, &clipped);
-                if (SUCCEEDED(m_extHr) && (rc.bottom > rc.top || rc.right > rc.left)) {
+                auto isReasonableCaretRect = [](const RECT& r) {
+                    LONG h = r.bottom - r.top;
+                    return (h > 0 && h < 120) || (h == 0 && r.right > r.left);
+                };
+                if (SUCCEEDED(m_extHr) && isReasonableCaretRect(rc)) {
                     m_rc = rc;
                     m_ok = true;
                 } else {
-                    // Fallback for TSF stores (e.g. Chromium EditContext) that return TS_E_NOLAYOUT or empty rect
-                    // for a zero-width collapsed selection range: probe 1 adjacent character!
+                    // Fallback for multi-line selections or TSF stores (e.g. Chromium EditContext)
+                    // that return TS_E_NOLAYOUT / oversized rect / empty rect for sel.range:
+                    // collapse to active caret end and probe collapsed & adjacent character bounds.
                     ITfRange* probe = nullptr;
                     if (SUCCEEDED(sel.range->Clone(&probe)) && probe) {
-                        LONG shifted = 0;
-                        if (SUCCEEDED(probe->ShiftEnd(ec, 1, &shifted, nullptr)) && shifted > 0) {
-                            RECT rc2{};
-                            HRESULT hr2 = view->GetTextExt(ec, probe, &rc2, &clipped);
-                            if (SUCCEEDED(hr2) && (rc2.bottom > rc2.top || rc2.right > rc2.left)) {
-                                m_rc = { rc2.left, rc2.top, rc2.left + 2, rc2.bottom };
-                                m_ok = true;
-                                m_extHr = hr2;
+                        TfActiveSelEnd ase = sel.style.ase;
+                        probe->Collapse(ec, (ase == TF_AE_START) ? TF_ANCHOR_START : TF_ANCHOR_END);
+                        RECT rc0{};
+                        HRESULT hr0 = view->GetTextExt(ec, probe, &rc0, &clipped);
+                        if (SUCCEEDED(hr0) && isReasonableCaretRect(rc0)) {
+                            m_rc = rc0;
+                            m_ok = true;
+                            m_extHr = hr0;
+                        }
+                        if (!m_ok) {
+                            LONG shifted = 0;
+                            if (SUCCEEDED(probe->ShiftEnd(ec, 1, &shifted, nullptr)) && shifted > 0) {
+                                RECT rc2{};
+                                HRESULT hr2 = view->GetTextExt(ec, probe, &rc2, &clipped);
+                                if (SUCCEEDED(hr2) && isReasonableCaretRect(rc2)) {
+                                    m_rc = { rc2.left, rc2.top, rc2.left + 2, rc2.bottom };
+                                    m_ok = true;
+                                    m_extHr = hr2;
+                                }
                             }
                         }
                         if (!m_ok) {
                             probe->Collapse(ec, TF_ANCHOR_START);
-                            shifted = 0;
+                            LONG shifted = 0;
                             if (SUCCEEDED(probe->ShiftStart(ec, -1, &shifted, nullptr)) && shifted < 0) {
                                 RECT rc2{};
                                 HRESULT hr2 = view->GetTextExt(ec, probe, &rc2, &clipped);
-                                if (SUCCEEDED(hr2) && (rc2.bottom > rc2.top || rc2.right > rc2.left)) {
+                                if (SUCCEEDED(hr2) && isReasonableCaretRect(rc2)) {
                                     m_rc = { rc2.right, rc2.top, rc2.right + 2, rc2.bottom };
                                     m_ok = true;
                                     m_extHr = hr2;
@@ -1095,17 +1111,24 @@ RECT TextService::GetRealCaretRect() {
         return anchor;
     }
 
-    // Native TSF apps (Chrome, Edge, Electron, Notepad, Word, VS Code, RichEdit)
-    if (m_realDoc && !m_realCtxIsTransitory) {
+    // Query TSF realCtx first for all non-game desktop apps (Chromium/Electron/VS Code EditContext
+    // sets TS_SS_TRANSITORY on its native TSFTextStore, so do NOT skip when m_realCtxIsTransitory!).
+    auto isNearWindow = [&](int x, int y) {
+        if (!hasWr) return (x > 0 || y > 0);
+        return (x >= wr.left - 32 && x <= wr.right + 32 && y >= wr.top - 32 && y <= wr.bottom + 32);
+    };
+
+    if (m_realDoc) {
         ITfContext* realCtx = nullptr;
         if (SUCCEEDED(m_realDoc->GetTop(&realCtx)) && realCtx) {
             auto* es = new GetCaretRectEditSession(realCtx);
             HRESULT hrSess = S_OK;
             HRESULT hrReq = realCtx->RequestEditSession(m_tid, es, TF_ES_SYNC | TF_ES_READ, &hrSess);
-            DebugLog("GetRealCaretRect TSF hrReq=0x%08lX hrSess=0x%08lX sel=[%ld,%ld] extHr=0x%08lX ok=%d rc=[%ld,%ld,%ld,%ld]",
-                hrReq, hrSess, es->m_selStart, es->m_selEnd, es->m_extHr, es->m_ok ? 1 : 0,
+            bool inBounds = es->m_ok && isNearWindow(es->m_rc.left, es->m_rc.top);
+            DebugLog("GetRealCaretRect TSF transitory=%d hrReq=0x%08lX hrSess=0x%08lX sel=[%ld,%ld] extHr=0x%08lX ok=%d inBounds=%d rc=[%ld,%ld,%ld,%ld]",
+                m_realCtxIsTransitory ? 1 : 0, hrReq, hrSess, es->m_selStart, es->m_selEnd, es->m_extHr, es->m_ok ? 1 : 0, inBounds ? 1 : 0,
                 es->m_rc.left, es->m_rc.top, es->m_rc.right, es->m_rc.bottom);
-            if (es->m_ok) {
+            if (inBounds) {
                 m_lastValidCaret = es->m_rc;
                 m_hasValidCaret = true;
                 m_lastCaretQueryMs = now;
@@ -1135,11 +1158,6 @@ RECT TextService::GetRealCaretRect() {
 
     // Fallback 2: Custom-caret IMM32 desktop apps (Qt / Notepad--, GTK, Java Swing, etc.)
     if (m_realCtxIsTransitory && hwnd && IsWindow(hwnd)) {
-        auto isNearWindow = [&](int x, int y) {
-            if (!hasWr) return (x > 0 || y > 0);
-            return (x >= wr.left - 32 && x <= wr.right + 32 && y >= wr.top - 32 && y <= wr.bottom + 32);
-        };
-
         // 2a: WM_IME_REQUEST(IMR_QUERYCHARPOSITION) — supported by Qt (Notepad--), Scintilla, etc.
         IMECHARPOSITION icp{};
         icp.dwSize = sizeof(icp);
