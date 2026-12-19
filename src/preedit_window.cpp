@@ -21,16 +21,44 @@ static UINT QueryMonitorDpi(HMONITOR hMon) {
     return 96;
 }
 
-static bool IsCurrentThreadDpiUnaware() {
+static DPI_AWARENESS GetCurrentThreadDpiAwareness() {
     using GetThreadDpiCtxFn = DPI_AWARENESS_CONTEXT(WINAPI*)();
     using GetAwarenessFn = DPI_AWARENESS(WINAPI*)(DPI_AWARENESS_CONTEXT);
     static auto fnCtx = (GetThreadDpiCtxFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetThreadDpiAwarenessContext");
     static auto fnAw  = (GetAwarenessFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetAwarenessFromDpiAwarenessContext");
     if (fnCtx && fnAw) {
-        return fnAw(fnCtx()) == DPI_AWARENESS_UNAWARE;
+        return fnAw(fnCtx());
     }
-    return false;
+    return DPI_AWARENESS_UNAWARE;
 }
+
+static UINT QuerySystemDpi() {
+    using GetDpiForSysFn = UINT(WINAPI*)();
+    static auto fn = (GetDpiForSysFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForSystem");
+    if (fn) {
+        UINT d = fn();
+        if (d > 0) return d;
+    }
+    HDC hdc = GetDC(nullptr);
+    UINT d = hdc ? (UINT)GetDeviceCaps(hdc, LOGPIXELSX) : 96;
+    if (hdc) ReleaseDC(nullptr, hdc);
+    return d > 0 ? d : 96;
+}
+
+static DPI_AWARENESS_CONTEXT ScopedSetThreadDpiContext(DPI_AWARENESS_CONTEXT ctx) {
+    using SetCtxFn = DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    static auto fn = (SetCtxFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext");
+    return fn ? fn(ctx) : nullptr;
+}
+
+static bool TryLogicalToPhysical(HWND hwnd, POINT& pt) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    using LogToPhysFn = BOOL(WINAPI*)(HWND, LPPOINT);
+    static auto fn = (LogToPhysFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "LogicalToPhysicalPointForPerMonitorDPI");
+    return fn ? (fn(hwnd, &pt) != FALSE) : false;
+}
+
+static volatile LONG g_activeOverlayTid = 0;
 
 } // namespace
 
@@ -111,9 +139,18 @@ void PreeditWindow::PushShmState(bool visible) {
     if (!m_shm || !m_remoteHostHwnd) return;
 
     DWORD myPid = GetCurrentProcessId();
-    // Don't clobber another foreground app's overlay when hiding
-    if (!visible && m_shm->ownerPid != 0 && m_shm->ownerPid != myPid) {
-        return;
+    LONG myTid = (LONG)GetCurrentThreadId();
+    // Don't clobber another foreground app's or another UI thread's active overlay when hiding
+    if (!visible) {
+        if (m_shm->ownerPid != 0 && m_shm->ownerPid != myPid) {
+            return;
+        }
+        LONG activeTid = InterlockedCompareExchange(&g_activeOverlayTid, 0, 0);
+        if (activeTid != 0 && activeTid != myTid) {
+            return;
+        }
+    } else {
+        InterlockedExchange(&g_activeOverlayTid, myTid);
     }
 
     InterlockedIncrement(&m_shm->seq); // odd = writing
@@ -154,6 +191,9 @@ void PreeditWindow::PushShmState(bool visible) {
 
     MemoryBarrier();
     InterlockedIncrement(&m_shm->seq); // even = stable
+    if (!visible) {
+        InterlockedCompareExchange(&g_activeOverlayTid, 0, myTid);
+    }
 
     PostMessageW(m_remoteHostHwnd, WM_OVERLAY_SYNC, myPid, 0);
 }
@@ -166,7 +206,12 @@ RECT PreeditWindow::UpdateAndShow(const std::wstring& text, LONG caretPos, const
 
     LONG clampedCaret = std::clamp<LONG>(caretPos, 0, (LONG)text.size());
 
-    if (m_wantVisible && m_text == text && m_caretPos == clampedCaret &&
+    bool overlayStillAlive = m_usingRemote
+        ? (m_remoteHostHwnd && IsWindow(m_remoteHostHwnd) && IsWindowVisible(m_remoteHostHwnd) &&
+           m_shm && m_shm->visible && m_shm->ownerPid == GetCurrentProcessId())
+        : (m_fallbackHwnd && IsWindowVisible(m_fallbackHwnd));
+
+    if (m_wantVisible && overlayStillAlive && m_text == text && m_caretPos == clampedCaret &&
         m_gameMode == gameUnifiedMode && EqualRect(&m_lastAnchor, &targetCaretRect)) {
         return m_targetRect;
     }
@@ -189,8 +234,11 @@ RECT PreeditWindow::UpdateAndShow(const std::wstring& text, LONG caretPos, const
     RECT localWork = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
     if (hMon && GetMonitorInfoW(hMon, &mi)) localWork = mi.rcWork;
 
-    bool dpiUnaware = IsCurrentThreadDpiUnaware();
-    UINT localDpi = dpiUnaware ? 96 : monDpi;
+    DPI_AWARENESS awareness = GetCurrentThreadDpiAwareness();
+    UINT sysDpi = QuerySystemDpi();
+    UINT localDpi = (awareness == DPI_AWARENESS_UNAWARE) ? 96
+                  : (awareness == DPI_AWARENESS_SYSTEM_AWARE) ? sysDpi
+                  : monDpi;
 
     // Compute layout in caller's coordinate space (needed for ChsIME GetTextExt docking in desktop mode)
     int charPx = MulDiv(m_fontSize, (int)localDpi, 96);
@@ -223,15 +271,90 @@ RECT PreeditWindow::UpdateAndShow(const std::wstring& text, LONG caretPos, const
 
     m_targetRect = { lx, ly, lx + estW, ly + estH };
 
-    // Convert coordinates to physical screen space for Per-Monitor DPI Aware MspyNoInlineTray.exe
+    // Convert coordinates to physical screen space for Per-Monitor DPI Aware MspyNoInlineTray.exe.
+    // Note: inside SYSTEM_AWARE (e.g. 32-bit TIM) or UNAWARE processes on a secondary monitor with
+    // different DPI, BOTH GetMonitorInfoW and GetDpiForMonitor return virtualized system-DPI values,
+    // and LogicalToPhysicalPointForPerMonitorDPI fails for points outside refHwnd!
+    // Use a thread-local PMV2 scope to map refHwnd's logical rect -> physical rect and query true monitor DPI/workArea.
     m_dpi = monDpi;
-    if (dpiUnaware && monDpi != 96) {
-        m_physX = MulDiv(lx, (int)monDpi, 96);
-        m_physY = MulDiv(ly, (int)monDpi, 96);
-        m_workArea.left   = MulDiv(localWork.left,   (int)monDpi, 96);
-        m_workArea.top    = MulDiv(localWork.top,    (int)monDpi, 96);
-        m_workArea.right  = MulDiv(localWork.right,  (int)monDpi, 96);
-        m_workArea.bottom = MulDiv(localWork.bottom, (int)monDpi, 96);
+    if (awareness != DPI_AWARENESS_PER_MONITOR_AWARE) {
+        HWND refHwnd = GetFocus();
+        if (refHwnd) refHwnd = GetAncestor(refHwnd, GA_ROOT);
+        if (!refHwnd) {
+            HWND fg = GetForegroundWindow();
+            DWORD fgPid = 0;
+            if (fg) GetWindowThreadProcessId(fg, &fgPid);
+            if (fgPid == GetCurrentProcessId()) refHwnd = fg;
+        }
+
+        bool converted = false;
+        RECT rcLog{};
+        if (refHwnd && IsWindow(refHwnd) && GetWindowRect(refHwnd, &rcLog)) {
+            int logW = rcLog.right - rcLog.left;
+            int logH = rcLog.bottom - rcLog.top;
+            if (logW > 0 && logH > 0) {
+                DPI_AWARENESS_CONTEXT prevCtx = ScopedSetThreadDpiContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                if (prevCtx) {
+                    RECT rcPhys{};
+                    if (GetWindowRect(refHwnd, &rcPhys)) {
+                        int physW = rcPhys.right - rcPhys.left;
+                        int physH = rcPhys.bottom - rcPhys.top;
+                        if (physW > 0 && physH > 0) {
+                            m_physX = rcPhys.left + MulDiv(lx - rcLog.left, physW, logW);
+                            m_physY = rcPhys.top  + MulDiv(ly - rcLog.top,  physH, logH);
+
+                            HMONITOR hPhysMon = MonitorFromPoint({ m_physX, m_physY }, MONITOR_DEFAULTTONEAREST);
+                            UINT physDpi = QueryMonitorDpi(hPhysMon);
+                            if (physDpi > 0) m_dpi = physDpi;
+                            MONITORINFO miPhys{};
+                            miPhys.cbSize = sizeof(miPhys);
+                            if (hPhysMon && GetMonitorInfoW(hPhysMon, &miPhys)) {
+                                m_workArea = miPhys.rcWork;
+                            } else {
+                                m_workArea = localWork;
+                            }
+                            converted = true;
+                        }
+                    }
+                    ScopedSetThreadDpiContext(prevCtx);
+                }
+            }
+        }
+
+        if (!converted) {
+            POINT ptPos = { lx, ly };
+            if (TryLogicalToPhysical(refHwnd, ptPos)) {
+                m_physX = ptPos.x;
+                m_physY = ptPos.y;
+                DPI_AWARENESS_CONTEXT prevCtx = ScopedSetThreadDpiContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                if (prevCtx) {
+                    HMONITOR hPhysMon = MonitorFromPoint({ m_physX, m_physY }, MONITOR_DEFAULTTONEAREST);
+                    UINT physDpi = QueryMonitorDpi(hPhysMon);
+                    if (physDpi > 0) m_dpi = physDpi;
+                    MONITORINFO miPhys{};
+                    miPhys.cbSize = sizeof(miPhys);
+                    if (hPhysMon && GetMonitorInfoW(hPhysMon, &miPhys)) {
+                        m_workArea = miPhys.rcWork;
+                    } else {
+                        m_workArea = localWork;
+                    }
+                    ScopedSetThreadDpiContext(prevCtx);
+                } else {
+                    m_workArea = localWork;
+                }
+            } else if (localDpi != monDpi && localDpi > 0) {
+                m_physX = MulDiv(lx, (int)monDpi, (int)localDpi);
+                m_physY = MulDiv(ly, (int)monDpi, (int)localDpi);
+                m_workArea.left   = MulDiv(localWork.left,   (int)monDpi, (int)localDpi);
+                m_workArea.top    = MulDiv(localWork.top,    (int)monDpi, (int)localDpi);
+                m_workArea.right  = MulDiv(localWork.right,  (int)monDpi, (int)localDpi);
+                m_workArea.bottom = MulDiv(localWork.bottom, (int)monDpi, (int)localDpi);
+            } else {
+                m_physX = lx;
+                m_physY = ly;
+                m_workArea = localWork;
+            }
+        }
     } else {
         m_physX = lx;
         m_physY = ly;

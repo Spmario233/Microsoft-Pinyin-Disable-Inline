@@ -183,12 +183,150 @@ public:
     }
 };
 
+static bool ProbeCaretRectInContext(
+    ITfContext* ctx, TfEditCookie ec,
+    RECT& outRc, bool& outWideFallback,
+    HRESULT& outExtHr, LONG& outSelStart, LONG& outSelEnd)
+{
+    outRc = { 0, 0, 0, 0 };
+    outWideFallback = false;
+    outExtHr = E_FAIL;
+    outSelStart = -1;
+    outSelEnd = -1;
+
+    TF_SELECTION sel{};
+    ULONG fetched = 0;
+    if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) || fetched == 0 || !sel.range) {
+        return false;
+    }
+
+    ITfRangeACP* acp = nullptr;
+    if (SUCCEEDED(sel.range->QueryInterface(IID_ITfRangeACP, (void**)&acp)) && acp) {
+        LONG len = 0;
+        if (SUCCEEDED(acp->GetExtent(&outSelStart, &len))) {
+            outSelEnd = outSelStart + len;
+        }
+        acp->Release();
+    }
+
+    bool ok = false;
+    ITfContextView* view = nullptr;
+    if (SUCCEEDED(ctx->GetActiveView(&view)) && view) {
+        BOOL clipped = FALSE;
+        auto isReasonableLineHeight = [](const RECT& r) {
+            LONG h = r.bottom - r.top;
+            return (h > 0 && h < 120) || (h == 0 && r.right > r.left);
+        };
+        auto isWideFallbackRect = [](const RECT& r) {
+            LONG w = r.right - r.left;
+            LONG h = r.bottom - r.top;
+            return (w > 32) && (h > 0 && h < 4000);
+        };
+
+        // 1. When a non-empty text span is selected, first probe a collapsed 0-char range at the
+        //    start of selection. Standard TSF stores return a crisp 0-2px caret rect here;
+        //    EditContext stores whose updateSelectionBounds falls back to full-line width when
+        //    selection is non-empty return width > 32px even for a collapsed 0-char range.
+        if (outSelStart >= 0 && outSelEnd > outSelStart) {
+            ITfRange* col = nullptr;
+            if (SUCCEEDED(sel.range->Clone(&col)) && col) {
+                col->Collapse(ec, TF_ANCHOR_START);
+                RECT rcCol{};
+                HRESULT hrCol = view->GetTextExt(ec, col, &rcCol, &clipped);
+                outExtHr = hrCol;
+                if (SUCCEEDED(hrCol)) {
+                    if (isReasonableLineHeight(rcCol) && (rcCol.right - rcCol.left) <= 32) {
+                        outRc = rcCol;
+                        outWideFallback = false;
+                        ok = true;
+                    } else if (isWideFallbackRect(rcCol)) {
+                        outRc = rcCol;
+                        outWideFallback = true;
+                        ok = true;
+                    }
+                }
+                col->Release();
+            }
+        }
+
+        // 2. Query sel.range directly (empty caret, or collapsed probe failed).
+        if (!ok) {
+            RECT rc{};
+            outExtHr = view->GetTextExt(ec, sel.range, &rc, &clipped);
+            if (SUCCEEDED(outExtHr)) {
+                bool isCollapsedSel = (outSelStart >= 0 && outSelEnd == outSelStart);
+                if (isReasonableLineHeight(rc)) {
+                    outRc = rc;
+                    outWideFallback = isCollapsedSel && ((rc.right - rc.left) > 32);
+                    ok = true;
+                } else if (isWideFallbackRect(rc)) {
+                    outRc = rc;
+                    outWideFallback = true;
+                    ok = true;
+                }
+            }
+        }
+
+        // 3. Fallback for stores returning TS_E_NOLAYOUT or empty rect:
+        //    collapse to active caret end and probe collapsed & +/-1 adjacent character bounds.
+        if (!ok) {
+            ITfRange* probe = nullptr;
+            if (SUCCEEDED(sel.range->Clone(&probe)) && probe) {
+                TfActiveSelEnd ase = sel.style.ase;
+                probe->Collapse(ec, (ase == TF_AE_START) ? TF_ANCHOR_START : TF_ANCHOR_END);
+                RECT rc0{};
+                HRESULT hr0 = view->GetTextExt(ec, probe, &rc0, &clipped);
+                if (SUCCEEDED(hr0) && isReasonableLineHeight(rc0)) {
+                    outRc = rc0;
+                    outWideFallback = ((rc0.right - rc0.left) > 32);
+                    outExtHr = hr0;
+                    ok = true;
+                }
+                if (!ok) {
+                    LONG shifted = 0;
+                    if (SUCCEEDED(probe->ShiftEnd(ec, 1, &shifted, nullptr)) && shifted > 0) {
+                        RECT rc2{};
+                        HRESULT hr2 = view->GetTextExt(ec, probe, &rc2, &clipped);
+                        if (SUCCEEDED(hr2) && isReasonableLineHeight(rc2)) {
+                            outRc = { rc2.left, rc2.top, rc2.left + 2, rc2.bottom };
+                            outWideFallback = ((rc2.right - rc2.left) > 120);
+                            outExtHr = hr2;
+                            ok = true;
+                        }
+                    }
+                }
+                if (!ok) {
+                    probe->Collapse(ec, TF_ANCHOR_START);
+                    LONG shifted = 0;
+                    if (SUCCEEDED(probe->ShiftStart(ec, -1, &shifted, nullptr)) && shifted < 0) {
+                        RECT rc2{};
+                        HRESULT hr2 = view->GetTextExt(ec, probe, &rc2, &clipped);
+                        if (SUCCEEDED(hr2) && isReasonableLineHeight(rc2)) {
+                            outRc = { rc2.right, rc2.top, rc2.right + 2, rc2.bottom };
+                            outWideFallback = ((rc2.right - rc2.left) > 120);
+                            outExtHr = hr2;
+                            ok = true;
+                        }
+                    }
+                }
+                probe->Release();
+            }
+        }
+
+        view->Release();
+    }
+
+    sel.range->Release();
+    return ok;
+}
+
 class GetCaretRectEditSession : public ITfEditSession {
     LONG m_ref = 1;
     ITfContext* m_ctx;
 public:
     RECT m_rc = { 0, 0, 0, 0 };
     bool m_ok = false;
+    bool m_isWideLineFallback = false;
     HRESULT m_extHr = E_FAIL;
     LONG m_selStart = -1;
     LONG m_selEnd = -1;
@@ -210,76 +348,47 @@ public:
     STDMETHODIMP_(ULONG) Release() override { ULONG r = InterlockedDecrement(&m_ref); if (r == 0) delete this; return r; }
 
     STDMETHODIMP DoEditSession(TfEditCookie ec) override {
-        TF_SELECTION sel{};
-        ULONG fetched = 0;
-        if (SUCCEEDED(m_ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &fetched)) && fetched > 0 && sel.range) {
-            ITfRangeACP* acp = nullptr;
-            if (SUCCEEDED(sel.range->QueryInterface(IID_ITfRangeACP, (void**)&acp)) && acp) {
-                LONG len = 0;
-                if (SUCCEEDED(acp->GetExtent(&m_selStart, &len))) {
-                    m_selEnd = m_selStart + len;
-                }
-                acp->Release();
-            }
+        m_ok = ProbeCaretRectInContext(m_ctx, ec, m_rc, m_isWideLineFallback, m_extHr, m_selStart, m_selEnd);
+        return S_OK;
+    }
+};
 
-            ITfContextView* view = nullptr;
-            if (SUCCEEDED(m_ctx->GetActiveView(&view)) && view) {
-                BOOL clipped = FALSE;
-                RECT rc{};
-                m_extHr = view->GetTextExt(ec, sel.range, &rc, &clipped);
-                auto isReasonableCaretRect = [](const RECT& r) {
-                    LONG h = r.bottom - r.top;
-                    return (h > 0 && h < 120) || (h == 0 && r.right > r.left);
-                };
-                if (SUCCEEDED(m_extHr) && isReasonableCaretRect(rc)) {
-                    m_rc = rc;
-                    m_ok = true;
-                } else {
-                    // Fallback for multi-line selections or TSF stores (e.g. Chromium EditContext)
-                    // that return TS_E_NOLAYOUT / oversized rect / empty rect for sel.range:
-                    // collapse to active caret end and probe collapsed & adjacent character bounds.
-                    ITfRange* probe = nullptr;
-                    if (SUCCEEDED(sel.range->Clone(&probe)) && probe) {
-                        TfActiveSelEnd ase = sel.style.ase;
-                        probe->Collapse(ec, (ase == TF_AE_START) ? TF_ANCHOR_START : TF_ANCHOR_END);
-                        RECT rc0{};
-                        HRESULT hr0 = view->GetTextExt(ec, probe, &rc0, &clipped);
-                        if (SUCCEEDED(hr0) && isReasonableCaretRect(rc0)) {
-                            m_rc = rc0;
-                            m_ok = true;
-                            m_extHr = hr0;
-                        }
-                        if (!m_ok) {
-                            LONG shifted = 0;
-                            if (SUCCEEDED(probe->ShiftEnd(ec, 1, &shifted, nullptr)) && shifted > 0) {
-                                RECT rc2{};
-                                HRESULT hr2 = view->GetTextExt(ec, probe, &rc2, &clipped);
-                                if (SUCCEEDED(hr2) && isReasonableCaretRect(rc2)) {
-                                    m_rc = { rc2.left, rc2.top, rc2.left + 2, rc2.bottom };
-                                    m_ok = true;
-                                    m_extHr = hr2;
-                                }
-                            }
-                        }
-                        if (!m_ok) {
-                            probe->Collapse(ec, TF_ANCHOR_START);
-                            LONG shifted = 0;
-                            if (SUCCEEDED(probe->ShiftStart(ec, -1, &shifted, nullptr)) && shifted < 0) {
-                                RECT rc2{};
-                                HRESULT hr2 = view->GetTextExt(ec, probe, &rc2, &clipped);
-                                if (SUCCEEDED(hr2) && isReasonableCaretRect(rc2)) {
-                                    m_rc = { rc2.right, rc2.top, rc2.right + 2, rc2.bottom };
-                                    m_ok = true;
-                                    m_extHr = hr2;
-                                }
-                            }
-                        }
-                        probe->Release();
-                    }
-                }
-                view->Release();
-            }
-            sel.range->Release();
+class PassiveCaretEditSession : public ITfEditSession {
+    LONG m_ref = 1;
+    TextService* m_svc;
+    ITfContext* m_ctx;
+public:
+    PassiveCaretEditSession(TextService* svc, ITfContext* ctx) : m_svc(svc), m_ctx(ctx) {
+        m_svc->AddRef();
+        m_ctx->AddRef();
+    }
+    ~PassiveCaretEditSession() {
+        m_svc->OnPassiveCaretSessionEnded();
+        m_ctx->Release();
+        m_svc->Release();
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_INVALIDARG;
+        if (riid == IID_IUnknown || riid == IID_ITfEditSession) {
+            *ppv = static_cast<ITfEditSession*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&m_ref); }
+    STDMETHODIMP_(ULONG) Release() override { ULONG r = InterlockedDecrement(&m_ref); if (r == 0) delete this; return r; }
+
+    STDMETHODIMP DoEditSession(TfEditCookie ec) override {
+        if (!m_svc->IsActiveForPassiveCaret()) return S_OK;
+        RECT rc{};
+        bool isWide = false;
+        HRESULT extHr = E_FAIL;
+        LONG selStart = -1, selEnd = -1;
+        if (ProbeCaretRectInContext(m_ctx, ec, rc, isWide, extHr, selStart, selEnd)) {
+            m_svc->OnPassiveCaretCaptured(rc, isWide);
         }
         return S_OK;
     }
@@ -347,6 +456,8 @@ STDMETHODIMP TextService::QueryInterface(REFIID riid, void** ppv) {
         *ppv = static_cast<ITfCompartmentEventSink*>(this);
     } else if (riid == IID_ITfUIElementSink) {
         *ppv = static_cast<ITfUIElementSink*>(this);
+    } else if (riid == IID_ITfTextLayoutSink) {
+        *ppv = static_cast<ITfTextLayoutSink*>(this);
     } else {
         *ppv = nullptr;
         return E_NOINTERFACE;
@@ -463,6 +574,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD d
         }
         curFocus->Release();
     }
+    UpdateRealLayoutSink();
 
     PostDeferredSync();
     return S_OK;
@@ -478,6 +590,7 @@ STDMETHODIMP TextService::Deactivate() {
     DebugLog("Deactivate tid=%lu", m_tid);
     m_active = false;
 
+    UnadviseRealLayoutSink();
     DisengageShadow(true);
     UninstallTransitoryWakeHook();
     SetThreadUiHijackCallback(nullptr, nullptr);
@@ -734,6 +847,11 @@ void TextService::EngageShadow() {
         // (via TSF ITfUIElementSink::BeginUIElement returning *pbShow = FALSE, or IMM32 WM_IME_SETCONTEXT
         // stripping ISC_SHOWUIALLCANDIDATEWINDOW). Desktop apps like Electron/Chromium/Qt stay in default mode!
         m_isGameMode = (IsForceNativeUIFast() && IsThreadAppHijackingUi());
+        if (m_isGameMode) {
+            UnadviseRealLayoutSink();
+        } else {
+            UpdateRealLayoutSink();
+        }
         if (m_isGameMode && m_realHwnd && IsWindow(m_realHwnd)) {
             if (m_immGuardedHwnd && m_immGuardedHwnd != m_realHwnd) {
                 DetachImmUiGuard(m_immGuardedHwnd);
@@ -844,6 +962,7 @@ STDMETHODIMP TextService::OnInitDocumentMgr(ITfDocumentMgr*) { return S_OK; }
 STDMETHODIMP TextService::OnUninitDocumentMgr(ITfDocumentMgr* pdim) {
     if (pdim && pdim == m_realDoc) {
         DebugLog("OnUninitDocumentMgr realDoc=%p", pdim);
+        UnadviseRealLayoutSink();
         DisengageShadow(false);
         m_realDoc->Release();
         m_realDoc = nullptr;
@@ -893,16 +1012,26 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* pdimFocus, ITfDocumentMgr* 
     m_realHwnd = newFocus;
     m_hasValidCaret = false;
     m_lastCaretQueryMs = 0;
+    UpdateRealLayoutSink();
 
     PostDeferredSync();
     return S_OK;
 }
 
 STDMETHODIMP TextService::OnPushContext(ITfContext*) {
-    if (m_active && !m_switchingFocus && !m_intercepting) PostDeferredSync();
+    if (m_active && !m_switchingFocus) {
+        UpdateRealLayoutSink();
+        if (!m_intercepting) PostDeferredSync();
+    }
     return S_OK;
 }
-STDMETHODIMP TextService::OnPopContext(ITfContext*) { return S_OK; }
+STDMETHODIMP TextService::OnPopContext(ITfContext* pic) {
+    if (pic && pic == m_layoutSinkCtx) {
+        UnadviseRealLayoutSink();
+        UpdateRealLayoutSink();
+    }
+    return S_OK;
+}
 
 // ITfThreadFocusSink
 STDMETHODIMP TextService::OnSetThreadFocus() {
@@ -1027,6 +1156,7 @@ void TextService::OnExplicitUiHijackDetected() {
     if (!m_active || !IsEnabledFast() || !IsForceNativeUIFast()) return;
     bool wasGameMode = m_isGameMode;
     m_isGameMode = true;
+    UnadviseRealLayoutSink();
     m_hasRemoteOverlay = (FindWindowW(kOverlayHostClassName, nullptr) != nullptr);
     m_lastOverlayCheckMs = GetTickCount64();
 
@@ -1062,6 +1192,85 @@ void TextService::WakeTargetMessageLoop() {
         g_tlsWokeInHook = true;
         PostMessageW(m_realHwnd, wakeMsg, 0, 0);
     }
+}
+
+void TextService::UnadviseRealLayoutSink() {
+    if (m_layoutSinkCtx) {
+        if (m_layoutSinkCookie != TF_INVALID_COOKIE) {
+            ITfSource* src = nullptr;
+            if (SUCCEEDED(m_layoutSinkCtx->QueryInterface(IID_ITfSource, (void**)&src)) && src) {
+                src->UnadviseSink(m_layoutSinkCookie);
+                src->Release();
+            }
+            m_layoutSinkCookie = TF_INVALID_COOKIE;
+        }
+        m_layoutSinkCtx->Release();
+        m_layoutSinkCtx = nullptr;
+    }
+}
+
+void TextService::UpdateRealLayoutSink() {
+    if (!m_active || m_isGameMode || !m_realDoc) {
+        UnadviseRealLayoutSink();
+        return;
+    }
+    ITfContext* topCtx = nullptr;
+    if (FAILED(m_realDoc->GetTop(&topCtx)) || !topCtx) {
+        UnadviseRealLayoutSink();
+        return;
+    }
+    if (topCtx == m_layoutSinkCtx) {
+        topCtx->Release();
+        return;
+    }
+    UnadviseRealLayoutSink();
+    ITfSource* src = nullptr;
+    if (SUCCEEDED(topCtx->QueryInterface(IID_ITfSource, (void**)&src)) && src) {
+        DWORD cookie = TF_INVALID_COOKIE;
+        if (SUCCEEDED(src->AdviseSink(IID_ITfTextLayoutSink, static_cast<ITfTextLayoutSink*>(this), &cookie))) {
+            m_layoutSinkCtx = topCtx;
+            m_layoutSinkCtx->AddRef();
+            m_layoutSinkCookie = cookie;
+            RequestPassiveCaretCapture();
+        }
+        src->Release();
+    }
+    topCtx->Release();
+}
+
+void TextService::RequestPassiveCaretCapture() {
+    if (!m_active || m_isGameMode || !m_layoutSinkCtx) return;
+    if (m_store && m_store->IsInComposition()) return;
+    if (m_passiveCaretPending) return;
+
+    m_passiveCaretPending = true;
+    auto* es = new PassiveCaretEditSession(this, m_layoutSinkCtx);
+    HRESULT hrSess = S_OK;
+    m_layoutSinkCtx->RequestEditSession(m_tid, es, TF_ES_READ, &hrSess);
+    es->Release();
+}
+
+STDMETHODIMP TextService::OnLayoutChange(ITfContext* pContext, TfLayoutCode lcode, ITfContextView*) {
+    if (!m_active || m_isGameMode || !pContext || pContext != m_layoutSinkCtx) return S_OK;
+    if (lcode != TF_LC_CHANGE) return S_OK;
+    RequestPassiveCaretCapture();
+    return S_OK;
+}
+
+void TextService::OnPassiveCaretCaptured(const RECT& rc, bool isWideFallback) {
+    if (!m_active || m_isGameMode || isWideFallback) return;
+    HWND hwnd = GetRealFocusHwnd();
+    if (!hwnd || !IsWindow(hwnd)) return;
+    RECT wr{};
+    if (GetWindowRect(hwnd, &wr)) {
+        if (rc.left < wr.left - 32 || rc.left > wr.right + 32 || rc.top < wr.top - 32 || rc.top > wr.bottom + 32) {
+            return;
+        }
+    }
+    m_lastNarrowCaret = rc;
+    m_lastNarrowHwnd = hwnd;
+    m_hasNarrowCaret = true;
+    DebugLog("OnLayoutChange narrowCaret hwnd=%p rc=[%ld,%ld,%ld,%ld]", hwnd, rc.left, rc.top, rc.right, rc.bottom);
 }
 
 // IShadowStoreHost
@@ -1125,11 +1334,53 @@ RECT TextService::GetRealCaretRect() {
             HRESULT hrSess = S_OK;
             HRESULT hrReq = realCtx->RequestEditSession(m_tid, es, TF_ES_SYNC | TF_ES_READ, &hrSess);
             bool inBounds = es->m_ok && isNearWindow(es->m_rc.left, es->m_rc.top);
-            DebugLog("GetRealCaretRect TSF transitory=%d hrReq=0x%08lX hrSess=0x%08lX sel=[%ld,%ld] extHr=0x%08lX ok=%d inBounds=%d rc=[%ld,%ld,%ld,%ld]",
-                m_realCtxIsTransitory ? 1 : 0, hrReq, hrSess, es->m_selStart, es->m_selEnd, es->m_extHr, es->m_ok ? 1 : 0, inBounds ? 1 : 0,
+            DebugLog("GetRealCaretRect TSF transitory=%d hrReq=0x%08lX hrSess=0x%08lX sel=[%ld,%ld] extHr=0x%08lX ok=%d wide=%d inBounds=%d rc=[%ld,%ld,%ld,%ld]",
+                m_realCtxIsTransitory ? 1 : 0, hrReq, hrSess, es->m_selStart, es->m_selEnd, es->m_extHr,
+                es->m_ok ? 1 : 0, es->m_isWideLineFallback ? 1 : 0, inBounds ? 1 : 0,
                 es->m_rc.left, es->m_rc.top, es->m_rc.right, es->m_rc.bottom);
             if (inBounds) {
-                m_lastValidCaret = es->m_rc;
+                RECT resolved = es->m_rc;
+                if (!es->m_isWideLineFallback) {
+                    m_lastNarrowCaret = resolved;
+                    m_lastNarrowHwnd = hwnd;
+                    m_hasNarrowCaret = true;
+                } else {
+                    // Wide full-line fallback (e.g. VS Code EditContext when text is selected:
+                    // left = editor contentLeft, right = editor right, top/bottom = exact line Y).
+                    // Recover X from the last narrow caret captured right before selection on the same line,
+                    // or from the mouse cursor if currently hovering on that line.
+                    bool recovered = false;
+                    if (m_hasNarrowCaret && m_lastNarrowHwnd == hwnd &&
+                        m_lastNarrowCaret.top >= es->m_rc.top - 8 &&
+                        m_lastNarrowCaret.bottom <= es->m_rc.bottom + 8 &&
+                        m_lastNarrowCaret.left >= es->m_rc.left - 4 &&
+                        m_lastNarrowCaret.left <= es->m_rc.right + 4) {
+                        resolved = { m_lastNarrowCaret.left, m_lastNarrowCaret.top, m_lastNarrowCaret.left + 2, m_lastNarrowCaret.bottom };
+                        recovered = true;
+                        DebugLog("GetRealCaretRect wideFallback -> lastNarrowCaret=[%ld,%ld,%ld,%ld]",
+                            resolved.left, resolved.top, resolved.right, resolved.bottom);
+                    }
+                    if (!recovered) {
+                        POINT pt{};
+                        if (GetCursorPos(&pt) &&
+                            pt.y >= es->m_rc.top - 10 && pt.y <= es->m_rc.bottom + 10 &&
+                            pt.x >= es->m_rc.left && pt.x <= es->m_rc.right) {
+                            LONG lineH = std::clamp(es->m_rc.bottom - es->m_rc.top, 18L, 48L);
+                            LONG top = ((es->m_rc.bottom - es->m_rc.top) > 60) ? (pt.y - lineH / 2) : es->m_rc.top;
+                            resolved = { pt.x, top, pt.x + 2, top + lineH };
+                            recovered = true;
+                            DebugLog("GetRealCaretRect wideFallback -> cursorPos=[%ld,%ld,%ld,%ld]",
+                                resolved.left, resolved.top, resolved.right, resolved.bottom);
+                        }
+                    }
+                    if (!recovered) {
+                        LONG lineH = std::clamp(es->m_rc.bottom - es->m_rc.top, 18L, 48L);
+                        resolved = { es->m_rc.left, es->m_rc.top, es->m_rc.left + 2, es->m_rc.top + lineH };
+                        DebugLog("GetRealCaretRect wideFallback -> lineStart=[%ld,%ld,%ld,%ld]",
+                            resolved.left, resolved.top, resolved.right, resolved.bottom);
+                    }
+                }
+                m_lastValidCaret = resolved;
                 m_hasValidCaret = true;
                 m_lastCaretQueryMs = now;
                 es->Release();

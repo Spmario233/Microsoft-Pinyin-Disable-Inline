@@ -12,6 +12,7 @@ class TextService
     , public ITfActiveLanguageProfileNotifySink
     , public ITfCompartmentEventSink
     , public ITfUIElementSink
+    , public ITfTextLayoutSink
     , public IPreeditHostCallbacks
     , public IShadowStoreHost {
 public:
@@ -52,6 +53,14 @@ public:
     STDMETHODIMP UpdateUIElement(DWORD dwUIElementId) override;
     STDMETHODIMP EndUIElement(DWORD dwUIElementId) override;
 
+    // ITfTextLayoutSink
+    STDMETHODIMP OnLayoutChange(ITfContext* pContext, TfLayoutCode lcode, ITfContextView* pView) override;
+
+    // Passive caret capture helpers (called by PassiveCaretEditSession)
+    bool IsActiveForPassiveCaret() const { return m_active && !m_isGameMode; }
+    void OnPassiveCaretCaptured(const RECT& rc, bool isWideFallback);
+    void OnPassiveCaretSessionEnded() { m_passiveCaretPending = false; }
+
     // IPreeditHostCallbacks
     void OnHostCommitDirect(const std::wstring& text) override;
     void OnHostFlushCommit() override;
@@ -82,6 +91,9 @@ private:
 
     void AdviseCompartment(REFGUID rguid, ITfCompartment** ppComp, DWORD* pCookie);
     void UnadviseCompartment(ITfCompartment** ppComp, DWORD* pCookie);
+    void UpdateRealLayoutSink();
+    void UnadviseRealLayoutSink();
+    void RequestPassiveCaretCapture();
 
     LONG m_ref = 1;
     HINSTANCE m_hInst = nullptr;
@@ -128,4 +140,11 @@ private:
     RECT m_lastValidCaret = { 200, 200, 202, 224 };
     bool m_hasValidCaret = false;
     ULONGLONG m_lastCaretQueryMs = 0;
+
+    ITfContext* m_layoutSinkCtx = nullptr;
+    DWORD m_layoutSinkCookie = TF_INVALID_COOKIE;
+    bool m_passiveCaretPending = false;
+    RECT m_lastNarrowCaret = { 0, 0, 0, 0 };
+    HWND m_lastNarrowHwnd = nullptr;
+    bool m_hasNarrowCaret = false;
 };

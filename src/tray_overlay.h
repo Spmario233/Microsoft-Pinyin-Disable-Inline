@@ -24,6 +24,7 @@ private:
     // Local snapshot rendered in WM_PAINT
     bool m_visible = false;
     DWORD m_ownerPid = 0;
+    int m_fgMismatchTicks = 0;
     bool m_gameUnified = false;
     int m_x = 200;
     int m_y = 200;

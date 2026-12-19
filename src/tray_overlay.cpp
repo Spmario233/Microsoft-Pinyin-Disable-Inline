@@ -7,6 +7,31 @@
 
 static const UINT_PTR kWatchdogTimerId = 1;
 
+namespace {
+
+static bool IsImeHelperProcess(DWORD pid) {
+    if (pid == 0) return false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return false;
+    wchar_t path[MAX_PATH] = {};
+    DWORD sz = MAX_PATH;
+    bool isIme = false;
+    if (QueryFullProcessImageNameW(hProc, 0, path, &sz) && sz > 0) {
+        const wchar_t* name = wcsrchr(path, L'\\');
+        name = name ? name + 1 : path;
+        if (_wcsicmp(name, L"ChsIME.exe") == 0 ||
+            _wcsicmp(name, L"ChtIME.exe") == 0 ||
+            _wcsicmp(name, L"TextInputHost.exe") == 0 ||
+            _wcsicmp(name, L"ctfmon.exe") == 0) {
+            isIme = true;
+        }
+    }
+    CloseHandle(hProc);
+    return isIme;
+}
+
+} // namespace
+
 TrayOverlayHost::~TrayOverlayHost() {
     Stop();
 }
@@ -110,33 +135,51 @@ void TrayOverlayHost::EnsureFonts(UINT dpi, int fontSize) {
 void TrayOverlayHost::SyncFromShm() {
     if (!m_shm || !m_hwnd) return;
 
-    // Lock-free seqlock read (retries if writer was mid-copy)
+    // Lock-free seqlock read (retries if writer was mid-copy).
+    // NEVER treat a failed read as visible=FALSE (which would spuriously hide the bar mid-typing)!
     OverlayShmData snap{};
-    for (int attempt = 0; attempt < 8; ++attempt) {
+    bool gotSnap = false;
+    for (int attempt = 0; attempt < 32; ++attempt) {
         LONG s1 = InterlockedCompareExchange(&m_shm->seq, 0, 0);
         if (s1 & 1) { SwitchToThread(); continue; }
         memcpy(&snap, m_shm, sizeof(OverlayShmData));
         MemoryBarrier();
         LONG s2 = InterlockedCompareExchange(&m_shm->seq, 0, 0);
-        if (s1 == s2) break;
+        if (s1 == s2) { gotSnap = true; break; }
+        SwitchToThread();
+    }
+    if (!gotSnap) {
+        PostMessageW(m_hwnd, WM_OVERLAY_SYNC, 0, 0);
+        return;
     }
 
     if (!snap.visible || snap.preedit[0] == L'\0') {
-        if (m_visible) {
+        if (m_visible || IsWindowVisible(m_hwnd)) {
             ShowWindow(m_hwnd, SW_HIDE);
             KillTimer(m_hwnd, kWatchdogTimerId);
             m_visible = false;
+            m_fgMismatchTicks = 0;
             m_lastGameCardW = 0;
         }
         return;
     }
 
     m_ownerPid = snap.ownerPid;
+    m_fgMismatchTicks = 0;
     m_gameUnified = (snap.gameUnifiedMode != FALSE);
     m_dpi = snap.dpi > 0 ? snap.dpi : 96;
     m_fontSize = std::clamp<int>(snap.fontSize, 10, 40);
     m_dark = (snap.dark != FALSE);
-    m_workArea = snap.workArea;
+    // Always clamp against the real physical monitor work area (MspyNoInlineTray is PMV2)
+    // so mixed-DPI virtualized workArea from legacy clients can never push the overlay off-screen.
+    HMONITOR hMon = MonitorFromPoint({ snap.x, snap.y }, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        m_workArea = mi.rcWork;
+    } else {
+        m_workArea = snap.workArea;
+    }
     m_caretPos = snap.caretPos;
     wcsncpy_s(m_preedit, snap.preedit, _TRUNCATE);
     m_candCount = std::clamp<int>(snap.candCount, 0, 10);
@@ -189,17 +232,29 @@ void TrayOverlayHost::SyncFromShm() {
     bool boundsChanged = (newX != m_x || newY != m_y || newW != m_w || newH != m_h);
     m_x = newX; m_y = newY; m_w = newW; m_h = newH;
 
-    if (!m_visible) {
+    bool needShow = !m_visible || !IsWindowVisible(m_hwnd);
+    if (needShow) {
         SetWindowPos(m_hwnd, HWND_TOPMOST, m_x, m_y, m_w, m_h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
+            SWP_NOACTIVATE | SWP_SHOWWINDOW);
         m_visible = true;
         SetTimer(m_hwnd, kWatchdogTimerId, 400, nullptr);
     } else if (boundsChanged) {
-        SetWindowPos(m_hwnd, nullptr, m_x, m_y, m_w, m_h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+        if (m_gameUnified) {
+            SetWindowPos(m_hwnd, nullptr, m_x, m_y, m_w, m_h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+        } else {
+            // In desktop mode, re-assert HWND_TOPMOST on updates so app popups/tooltips/IME windows
+            // cannot bury the preedit bar while typing.
+            SetWindowPos(m_hwnd, HWND_TOPMOST, m_x, m_y, m_w, m_h,
+                SWP_NOACTIVATE | SWP_NOREDRAW);
+        }
+    } else if (!m_gameUnified && !(GetWindowLongPtrW(m_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+        SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
     InvalidateRect(m_hwnd, nullptr, FALSE);
+    UpdateWindow(m_hwnd);
 }
 
 void TrayOverlayHost::Paint(HDC hdc) {
@@ -358,12 +413,25 @@ LRESULT TrayOverlayHost::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kWatchdogTimerId && m_visible) {
             HWND fg = GetForegroundWindow();
+            if (!fg) {
+                // Transient NULL foreground during window transitions/popups — do not hide!
+                return 0;
+            }
             DWORD fgPid = 0;
-            if (fg) GetWindowThreadProcessId(fg, &fgPid);
-            if (fgPid != m_ownerPid) {
+            GetWindowThreadProcessId(fg, &fgPid);
+            if (fgPid == m_ownerPid || fgPid == GetCurrentProcessId() || IsImeHelperProcess(fgPid)) {
+                m_fgMismatchTicks = 0;
+                if (!IsWindowVisible(m_hwnd)) {
+                    SetWindowPos(m_hwnd, HWND_TOPMOST, m_x, m_y, m_w, m_h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    InvalidateRect(m_hwnd, nullptr, FALSE);
+                    UpdateWindow(m_hwnd);
+                }
+            } else if (++m_fgMismatchTicks >= 3) {
                 ShowWindow(m_hwnd, SW_HIDE);
                 KillTimer(m_hwnd, kWatchdogTimerId);
                 m_visible = false;
+                m_fgMismatchTicks = 0;
                 m_lastGameCardW = 0;
             }
         }
